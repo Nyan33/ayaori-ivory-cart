@@ -41,6 +41,7 @@ third_party/ayaori/factory_bank.hpp
 third_party/ayaori/soundfont.cpp
 third_party/ayaori/soundfont.hpp
 tools/package.py
+tools/source-revision.txt
 tools/source.list
 tools/verify.py
 ui/choice.cpp
