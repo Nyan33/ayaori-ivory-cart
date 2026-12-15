@@ -1,0 +1,220 @@
+name: Build Ivory Cart Linux x64 and attach to v1.0.0
+
+on:
+  workflow_dispatch:
+    inputs:
+      attach_linux:
+        description: Add the tested Linux ZIP and checksum to the existing v1.0.0 release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# This backfill never builds a moving branch and never creates a release or tag.
+env:
+  RELEASE_TAG: v1.0.0
+  RELEASE_COMMIT: 251f872f592921b8bc760ee9e9eb2164522152a8
+  RELEASE_ID: '483767923'
+  SDK_COMMIT: de7101030157652eaa97f754b31d0857cce4505e
+  LINUX_ZIP: IvoryCart-1.0.0-linux-x86_64.zip
+  WINDOWS_ZIP: IvoryCart-1.0.0-windows-x86_64.zip
+
+jobs:
+  verify:
+    if: github.repository == 'Nyan33/ayaori-ivory-cart' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      archive_sha: ${{ steps.package.outputs.archive_sha }}
+      checksum_sha: ${{ steps.package.outputs.checksum_sha }}
+    steps:
+      - name: Fetch the actual v1.0.0 source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/v1.0.0
+          path: plugin-source
+          persist-credentials: false
+      - name: Fetch the independent ABI 2 reference host
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Nyan33/ayaori-plugin-sdk
+          ref: de7101030157652eaa97f754b31d0857cce4505e
+          path: reference-sdk
+          persist-credentials: false
+      - name: Verify the tag, source tree and SDK before running builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == x86_64 ]]
+          [[ "$(git -C plugin-source rev-parse HEAD)" == "$RELEASE_COMMIT" ]]
+          [[ "$(git -C plugin-source rev-parse 'HEAD^{tree}')" == 766c86882ba8a97b950ed2b1b94706dcd9bb11df ]]
+          [[ "$(git -C reference-sdk rev-parse HEAD)" == "$SDK_COMMIT" ]]
+          [[ -z "$(git -C plugin-source status --porcelain --untracked-files=all)" ]]
+          [[ -z "$(git -C reference-sdk status --porcelain --untracked-files=all)" ]]
+      - name: Install Linux GUI dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl-dev libglx-dev libegl-dev libopengl-dev libxkbcommon-dev libxcb-cursor0
+      - name: Install Qt 6.8.3 for the Linux editor
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: '6.8.3'
+          arch: linux_gcc_64
+          aqtversion: '==3.3.0'
+          py7zrversion: '==1.1.0'
+          cache: false
+      - name: Build, test and load the extracted Linux bundle
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S plugin-source -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2
+          ctest --test-dir build --output-on-failure --no-tests=error
+          cmake -S reference-sdk -B build-sdk -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build-sdk --parallel 2 --target ayplug Trim_bundle
+          # Its inventory check must validate the checked-out tag, not the
+          # commit containing this workflow. The override is local to verify.py.
+          GITHUB_SHA="$RELEASE_COMMIT" GITHUB_REF="refs/tags/$RELEASE_TAG" \
+            python3 -B plugin-source/tools/verify.py --sdk reference-sdk --sdk-build build-sdk --build build --dest dist
+          cd dist
+          [[ "$(find . -maxdepth 1 -type f | wc -l)" == 2 ]]
+          [[ -f "$LINUX_ZIP" && -f "$LINUX_ZIP.sha256" ]]
+          sha256sum --strict -c "$LINUX_ZIP.sha256"
+          archive_sha="$(sha256sum "$LINUX_ZIP" | cut -d ' ' -f1)"
+          checksum_sha="$(sha256sum "$LINUX_ZIP.sha256" | cut -d ' ' -f1)"
+          {
+            printf 'archive_sha=%s\n' "$archive_sha"
+            printf 'checksum_sha=%s\n' "$checksum_sha"
+          } >> "$GITHUB_OUTPUT"
+      - name: Store only the tested Linux ZIP and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ivory-linux-x86_64-${{ github.run_id }}
+          path: |
+            dist/IvoryCart-1.0.0-linux-x86_64.zip
+            dist/IvoryCart-1.0.0-linux-x86_64.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  attach:
+    needs: verify
+    if: github.repository == 'Nyan33/ayaori-ivory-cart' && github.ref == 'refs/heads/main' && inputs.attach_linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: ivory-cart-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Download the tested artifact from this run only
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ivory-linux-x86_64-${{ github.run_id }}
+          path: verified
+      - name: Attach Linux files without replacing any asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: Nyan33/ayaori-ivory-cart
+          ARCHIVE_SHA: ${{ needs.verify.outputs.archive_sha }}
+          CHECKSUM_SHA: ${{ needs.verify.outputs.checksum_sha }}
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          fail() { printf '%s\n' "$*" >&2; exit 1; }
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == "$GH_REPO" ]]
+          [[ "$ARCHIVE_SHA" =~ ^[0-9a-f]{64}$ && "$CHECKSUM_SHA" =~ ^[0-9a-f]{64}$ ]]
+          cd verified
+          [[ "$(find . -mindepth 1 -maxdepth 1 | wc -l)" == 2 ]]
+          for file in "$LINUX_ZIP" "$LINUX_ZIP.sha256"; do
+            [[ -f "$file" && ! -L "$file" ]] || fail "Missing safe artifact file: $file"
+          done
+          # Never run binaries, extract user-controlled paths, or execute code
+          # from the artifact in this write-enabled job.
+          [[ "$(cat "$LINUX_ZIP.sha256")" == "$ARCHIVE_SHA  $LINUX_ZIP" ]]
+          printf '%s  %s\n' "$ARCHIVE_SHA" "$LINUX_ZIP" "$CHECKSUM_SHA" "$LINUX_ZIP.sha256" | sha256sum -c
+          python3 - "$LINUX_ZIP" <<'PYTHON'
+          import json, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              manifest = json.loads(archive.read("IvoryCart.ayplug/manifest.json"))
+              assert archive.testzip() is None
+              assert (manifest["id"], manifest["version"], manifest["target"], manifest["abi"]) == (
+                  "org.ayaori.ivory-cart", "1.0.0", "linux-x86_64", 2)
+          PYTHON
+          ZIP_WIN_SHA=2018380d22d7853d686a6bcc8e39c74ec89a0d2ccdd7e7ee4b82c219e3fed586
+          SUM_WIN_SHA=9dcdfe6c2b4e80464571669e0f48b191148f029f4b8440563ff2bf625cc2ad46
+          RELEASE_PATH="repos/$GH_REPO/releases/$RELEASE_ID"
+          inspect_release() {
+            local now
+            now="$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG")"
+            jq -e --arg sha "$RELEASE_COMMIT" '.object.type == "commit" and .object.sha == $sha' <<< "$now" >/dev/null || fail "The release tag no longer points to the pinned commit."
+            now="$(gh api "$RELEASE_PATH")"
+            jq -e --argjson id "$RELEASE_ID" --arg tag "$RELEASE_TAG" \
+              '.id == $id and .tag_name == $tag and .draft == false and .prerelease == false and .immutable == false' <<< "$now" >/dev/null \
+              || fail "Expected existing, published, mutable v1.0.0 release."
+            jq -e --arg name "$WINDOWS_ZIP" --arg zip "sha256:$ZIP_WIN_SHA" --arg sum "sha256:$SUM_WIN_SHA" '
+              ([.assets[] | select(.id == 886766814 and .name == $name and .digest == $zip and .state == "uploaded")] | length) == 1
+              and ([.assets[] | select(.id == 886766812 and .name == ($name + ".sha256") and .digest == $sum and .state == "uploaded")] | length) == 1' <<< "$now" >/dev/null || fail "The original Windows assets do not match."
+            printf '%s\n' "$now"
+          }
+          asset_status() {
+            local snapshot="$1" file="$2" sha="$3" matches
+            matches="$(jq -c --arg name "$file" '[.assets[] | select(.name == $name)]' <<< "$snapshot")"
+            if [[ "$matches" == "[]" ]]; then
+              echo missing
+            else
+              jq -e --arg digest "sha256:$sha" --argjson size "$(stat -c %s "$file")" \
+                'length == 1 and .[0].digest == $digest and .[0].size == $size and .[0].state == "uploaded"' <<< "$matches" >/dev/null \
+                || fail "Conflicting release asset $file. Do not remove or overwrite it."
+              echo present
+            fi
+          }
+          verify_windows_download() {
+            local dir="$1"
+            gh release download "$RELEASE_TAG" --repo "$GH_REPO" --dir "$dir" \
+              --pattern "$WINDOWS_ZIP" --pattern "$WINDOWS_ZIP.sha256"
+            (cd "$dir"; printf '%s  %s\n' "$ZIP_WIN_SHA" "$WINDOWS_ZIP" "$SUM_WIN_SHA" "$WINDOWS_ZIP.sha256" | sha256sum -c)
+          }
+          before="$(inspect_release)"
+          # Preflight both names before attaching either file.
+          archive_state="$(asset_status "$before" "$LINUX_ZIP" "$ARCHIVE_SHA")"
+          checksum_state="$(asset_status "$before" "$LINUX_ZIP.sha256" "$CHECKSUM_SHA")"
+          verify_windows_download windows-before
+          attach_asset() {
+            local file="$1" mime="$2" sha="$3" state="$4" result
+            if [[ "$state" == missing ]]; then
+              # Exact release ID, not a moving tag lookup. The server
+              # returns a conflict for a duplicate name; there is no delete path.
+              result="$(curl --proto '=https' --tlsv1.2 --silent --show-error --fail-with-body \
+                --connect-timeout 10 --max-time 120 --request POST \
+                --header "Authorization: Bearer $GH_TOKEN" \
+                --header 'Accept: application/vnd.github+json' \
+                --header "Content-Type: $mime" --data-binary "@$file" \
+                "https://uploads.github.com/$RELEASE_PATH/assets?name=$file")"
+              jq -e --arg name "$file" --arg digest "sha256:$sha" \
+                '.name == $name and .digest == $digest and .state == "uploaded"' <<< "$result" >/dev/null
+            fi
+          }
+          attach_asset "$LINUX_ZIP" application/zip "$ARCHIVE_SHA" "$archive_state"
+          attach_asset "$LINUX_ZIP.sha256" text/plain "$CHECKSUM_SHA" "$checksum_state"
+          after="$(inspect_release)"
+          release_header() {
+            jq -Sc '{id, tag_name, target_commitish, name, body, draft, prerelease, immutable}'
+          }
+          [[ "$(release_header <<< "$before")" == "$(release_header <<< "$after")" ]] || fail "Release metadata changed during attachment."
+          [[ "$(asset_status "$after" "$LINUX_ZIP" "$ARCHIVE_SHA")" == present ]]
+          [[ "$(asset_status "$after" "$LINUX_ZIP.sha256" "$CHECKSUM_SHA")" == present ]]
+          gh release download "$RELEASE_TAG" --repo "$GH_REPO" --dir linux-after \
+            --pattern "$LINUX_ZIP" --pattern "$LINUX_ZIP.sha256"
+          cmp "$LINUX_ZIP" "linux-after/$LINUX_ZIP"
+          cmp "$LINUX_ZIP.sha256" "linux-after/$LINUX_ZIP.sha256"
+          verify_windows_download windows-after
+          cmp "windows-before/$WINDOWS_ZIP" "windows-after/$WINDOWS_ZIP"
+          cmp "windows-before/$WINDOWS_ZIP.sha256" "windows-after/$WINDOWS_ZIP.sha256"
+          printf '[Verified Ivory Cart Linux x64](https://github.com/%s/releases/download/%s/%s)\n\nSHA-256: `%s`\n' \
+            "$GH_REPO" "$RELEASE_TAG" "$LINUX_ZIP" "$ARCHIVE_SHA" >> "$GITHUB_STEP_SUMMARY"
