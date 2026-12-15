@@ -90,29 +90,36 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GH_REPO" == "Nyan33/ayaori-ivory-cart" && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          fail() { printf '%s\n' "$1" >&2; exit 1; }
+          [[ "$GH_REPO" == "Nyan33/ayaori-ivory-cart" && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "Unexpected repository or commit"
           shopt -s nullglob
           candidates=(IvoryCart-*-windows-x86_64.zip)
-          [[ ${#candidates[@]} == 1 ]]
+          [[ ${#candidates[@]} == 1 ]] || fail "Expected exactly one verified Windows ZIP"
           archive="${candidates[0]}"
-          [[ "$archive" =~ ^IvoryCart-((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))-windows-x86_64\.zip$ ]]
+          [[ "$archive" =~ ^IvoryCart-((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))-windows-x86_64\.zip$ ]] || fail "Unexpected Windows ZIP name"
           tag="v${BASH_REMATCH[1]}"
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            [[ "$GITHUB_REF" == refs/heads/main && "$MANUAL_PUBLISH" == true && "$MANUAL_VERSION" == "$tag" ]]
+            [[ "$GITHUB_REF" == refs/heads/main && "$MANUAL_PUBLISH" == true && "$MANUAL_VERSION" == "$tag" ]] || fail "Manual inputs did not match the main package version"
           else
-            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/tags/$tag" ]]
+            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/tags/$tag" ]] || fail "Push tag did not match the package version"
           fi
-          [[ -f "$archive" && ! -L "$archive" && -f "$archive.sha256" && ! -L "$archive.sha256" ]]
-          [[ "$(sha256sum "$archive")" == "$(cat "$archive.sha256")" ]]
+          [[ -f "$archive" && ! -L "$archive" && -f "$archive.sha256" && ! -L "$archive.sha256" ]] || fail "Verified ZIP or checksum missing"
           # Never execute code from the artifact in this write-enabled job.
           python - "$archive" "$tag" <<'PYTHON'
-          import json, sys, zipfile
-          with zipfile.ZipFile(sys.argv[1]) as bundle:
+          import hashlib, json, pathlib, sys, zipfile
+          archive = pathlib.Path(sys.argv[1])
+          expected = pathlib.Path(str(archive) + ".sha256").read_text(encoding="ascii").split()
+          with archive.open("rb") as stream:
+              actual = hashlib.file_digest(stream, "sha256").hexdigest()
+          if expected != [actual, archive.name]:
+              raise SystemExit("Package SHA-256 or checksum filename mismatch")
+          with zipfile.ZipFile(archive) as bundle:
               manifest = json.loads(bundle.read("IvoryCart.ayplug/manifest.json"))
               if (bundle.testzip() is not None or manifest["id"] != "org.ayaori.ivory-cart"
                       or "v" + manifest["version"] != sys.argv[2] or manifest["target"] != "windows-x86_64"):
                   raise SystemExit("Package identity, tag or integrity mismatch")
           PYTHON
+          echo "Verified ZIP identity, manifest and SHA-256."
           refs="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')"
           if grep -Fxq "refs/tags/$tag" <<<"$refs"; then
             [[ "$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
@@ -127,7 +134,7 @@ jobs:
             exit 1
           fi
           uri="https://github.com/$GH_REPO/releases/download/$tag/$archive"
-          [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]
+          [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] || fail "Main changed after this build"
           gh release create "$tag" "${options[@]}" "$archive" "$archive.sha256" \
             --title "Ivory Cart $tag" \
             --notes "[Windows x64 ZIP]($uri) · [SHA-256]($uri.sha256). Extract and copy the complete IvoryCart.ayplug folder. Requires an AyPlug 2 host with AY_MEDIA_V2, a compatible Qt editor host and your own uncompressed SF2. See [installation](https://github.com/$GH_REPO/blob/$tag/INSTALL.md)."
