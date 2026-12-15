@@ -88,11 +88,17 @@ cannot be used for a release.
 - Load an approved editor and its checked runtime resource separately from the
   processor. A host with the media bridge uses `ayaori_editor_media_v1`.
   Hosts using only the base editor factory handle bank selection themselves.
-- The Windows workflow builds and tests the extracted bundle on a Windows
-  runner. A matching version tag publishes the ZIP and its checksum. The ZIP
-  contains the intact **IvoryCart.ayplug/** directory and corresponding source.
-  To package locally run `python tools/package.py build/Release/IvoryCart.ayplug windows-x86_64 dist`
-  with a fresh output directory.
+- The release workflow tests the extracted bundles on native Windows and Linux
+  x64 runners. A new matching version tag publishes both binary ZIPs and their
+  SHA-256 files after verification. The ZIP contains the intact **IvoryCart.ayplug/**
+  directory with notices, not an embedded source tree.
+- To package locally, use a checkout of the exact source tag or extract that
+  release's **Source code**. The archive records its exact source commit, so
+  neither building nor packaging it requires a Git checkout. Run
+  `python tools/package.py build/Release/IvoryCart.ayplug windows-x86_64 dist`
+  on Windows or `python3 tools/package.py build/IvoryCart.ayplug linux-x86_64 dist`
+  on Linux, using a fresh output directory. Previously published 1.0.0 ZIPs
+  retain their original contents.
 
 ## Licenses
 

@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Check round-trip fidelity and rejection of stale or unrelated files."""
+import io
 import shutil
+import subprocess
 import sys
 import tempfile
 import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from package import CREDIT, MODEL, NAME, NOTICES, collect, create, require
+from package import CREDIT, MODEL, NAME, NOTICES, ROOT, collect, create, require, source_revision
 
 
 def rejected(action):
@@ -16,6 +18,32 @@ def rejected(action):
     except (OSError, ValueError):
         return
     raise AssertionError("Unexpected success")
+
+
+def exercise_export():
+    if not shutil.which("git"):
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        repository, exported = base / "repo", base / "renamed clean Source code"
+        repository.mkdir()
+        (repository / "tools").mkdir()
+        shutil.copyfile(ROOT / ".gitattributes", repository / ".gitattributes")
+        (repository / "tools/source-revision.txt").write_text("$Format:%H$\n", encoding="ascii")
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(repository), *args])
+        git("init", "-q")
+        git("add", ".gitattributes", "tools/source-revision.txt")
+        git("-c", "user.name=Archive fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "export revision fixture")
+        exact = git("rev-parse", "HEAD").decode("ascii").strip()
+        with zipfile.ZipFile(io.BytesIO(git("archive", "--format=zip", "HEAD"))) as z:
+            z.extract("tools/source-revision.txt", exported)
+        require(not (exported / ".git").exists() and source_revision(exported) == exact,
+                "GitHub-style source export did not preserve the exact revision")
+        (exported / "tools/source-revision.txt").write_text("$Format:%H$\n", encoding="ascii")
+        rejected(lambda: source_revision(exported))
+        print("Exact Git archive commit without .git verified")
 
 
 def exercise(source, target):
@@ -53,4 +81,5 @@ def exercise(source, target):
 
 
 if __name__ == "__main__":
+    exercise_export()
     exercise(Path(sys.argv[1]), sys.argv[2])

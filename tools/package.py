@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import stat
 import struct
@@ -124,6 +125,22 @@ def collect(folder, target):
     return data
 
 
+def source_revision(root=None):
+    """Use the checkout's HEAD, or git archive's exact exported commit."""
+    origin = ROOT if root is None else root
+    if (origin / ".git").exists():
+        revision = subprocess.check_output(
+            ["git", "-C", str(origin), "rev-parse", "HEAD"], text=True).strip()
+    else:
+        revision = read(origin, "tools/source-revision.txt").decode("ascii").strip()
+    require(re.fullmatch(r"[a-f0-9]{40}", revision),
+            "No exact source revision; extract GitHub Source code or check out the matching tag.")
+    if root is None and os.environ.get("GITHUB_ACTIONS") == "true":
+        require((origin / ".git").exists() and revision == os.environ.get("GITHUB_SHA"),
+                "CI packaging requires the matching GitHub checkout.")
+    return revision
+
+
 def inventory(folder, target):
     items = {f"{NAME}/{k}": data for k, data in collect(folder, target).items()}
     sources = read(ROOT, "tools/source.list").decode().splitlines()
@@ -132,8 +149,7 @@ def inventory(folder, target):
         require(rel.endswith((".h", ".hpp", ".cpp", ".py", ".cmake", ".md", ".txt", ".list", ".yml", ".png"))
                 or rel in ("LICENSE", "NOTICE", CREDIT, "docs/screenshots/NOTICE"), f"Unknown file: {rel}")
         read(ROOT, rel)
-    revision = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
-    require(re.fullmatch(r"[a-f0-9]{40}", revision), "Invalid source revision")
+    revision = source_revision()
     for rel in sorted(NOTICES - {"SOURCE.txt"}):
         items[f"{NAME}/{rel}"] = read(ROOT, rel)
     items[f"{NAME}/SOURCE.txt"] = (
