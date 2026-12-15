@@ -9,7 +9,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from package import NAME, ROOT, TARGETS, collect, create, require, sha, version
+from package import NOTICES, NAME, ROOT, TARGETS, collect, create, require, sha, version
 
 
 REFERENCE = "de7101030157652eaa97f754b31d0857cce4505e"
@@ -79,7 +79,9 @@ def validate(args):
         with zipfile.ZipFile(archive) as z:
             z.extractall(install)
         plugin = install / NAME
-        require(collect(plugin, TARGET) == trusted, "Installed tree mismatch")
+        collect_installed = collect(plugin, TARGET)
+        require(set(collect_installed) == set(trusted) | NOTICES and
+                all(collect_installed.get(k) == v for k, v in trusted.items()), "Installed tree mismatch")
         run(processor, plugin, "identity")
         run(viewer, plugin)
         source_pin = sha(trusted[module])

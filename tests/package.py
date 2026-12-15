@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from package import CREDIT, MODEL, NAME, collect, create, require
+from package import CREDIT, MODEL, NAME, NOTICES, collect, create, require
 
 
 def rejected(action):
@@ -27,11 +27,16 @@ def exercise(source, target):
         rejected(lambda: create(source, target, base / "out"))
         with zipfile.ZipFile(first) as z:
             require(sum(name.endswith(".glb") for name in z.namelist()) == 1, "Duplicate or missing runtime model")
+            require(set(z.namelist()) == {"INSTALL.md"} | {
+                NAME + "/" + n for n in set(collect(source, target)) | NOTICES
+            }, "Unexpected binary archive inventory")
             z.extractall(base / "Clean install")
         folder = base / "Clean install" / NAME
-        require(collect(folder, target) == collect(source, target), "Extraction changed the bundle")
-        require((base / "Clean install/Source/CMakeLists.txt").is_file(), "Build files missing")
-        for item in ("editor.json", "manifest.json", MODEL, CREDIT):
+        installed = collect(folder, target)
+        require(all(installed[k] == v for k, v in collect(source, target).items()), "Extraction changed runtime files")
+        require(installed["SOURCE.txt"].startswith(b"Corresponding source: https://github.com/Nyan33/ayaori-ivory-cart/archive/"),
+                "Corresponding Source link missing")
+        for item in ("editor.json", "manifest.json", MODEL, CREDIT, *sorted(NOTICES)):
             path = folder / item
             previous = path.read_bytes()
             path.write_bytes(previous[:-8])

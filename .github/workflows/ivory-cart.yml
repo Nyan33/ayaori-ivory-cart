@@ -6,25 +6,19 @@ on:
   pull_request:
     branches: [main, develop]
   workflow_dispatch:
-    inputs:
-      publish:
-        type: boolean
-        description: Publish the verified main build as a new release
-        required: false
-        default: false
-      version:
-        type: string
-        description: Exact release tag, including the leading v
-        required: true
-        default: 'v1.0.0'
 
 permissions:
   contents: read
 
 jobs:
   verify:
-    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
-    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-2022, target: windows-x86_64, qt: win64_msvc2022_64}
+          - {os: ubuntu-24.04, target: linux-x86_64, qt: linux_gcc_64}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,28 +31,40 @@ jobs:
           ref: de7101030157652eaa97f754b31d0857cce4505e
           path: reference-sdk
           persist-credentials: false
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl-dev libglx-dev libegl-dev libopengl-dev libxkbcommon-dev libxcb-cursor0
       - name: Install native Qt 6 for the companion editor
         uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: '6.8.3'
-          arch: win64_msvc2022_64
+          arch: ${{ matrix.qt }}
           aqtversion: '==3.3.0'
           py7zrversion: '==1.1.0'
           cache: false
-      - name: Build, test and load the extracted Windows bundle
+      - name: Build, test and load the extracted bundle
         shell: bash
         run: |
           set -euo pipefail
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            generator=(-G "Visual Studio 17 2022" -A x64)
+            binary_dir=build/Release
+          else
+            generator=(-G Ninja -DCMAKE_BUILD_TYPE=Release)
+            binary_dir=build
+          fi
+          cmake -S . -B build "${generator[@]}"
           cmake --build build --config Release --parallel 2
           ctest --test-dir build -C Release --output-on-failure --no-tests=error
-          cmake -S reference-sdk -B build-sdk -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=OFF
+          cmake -S reference-sdk -B build-sdk "${generator[@]}" -DBUILD_TESTING=OFF
           cmake --build build-sdk --config Release --parallel 2 --target ayplug Trim_bundle
-          python -B tools/verify.py --sdk reference-sdk --sdk-build build-sdk --build build/Release --dest dist
+          python -B tools/verify.py --sdk reference-sdk --sdk-build build-sdk --build "$binary_dir" --dest dist
       - name: Store the tested ZIP and checksum only
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ivory-windows-x86_64-${{ github.sha }}
+          name: ivory-${{ matrix.target }}-${{ github.sha }}
           path: dist/
           if-no-files-found: error
           retention-days: 7
@@ -67,78 +73,81 @@ jobs:
     needs: verify
     if: >-
       github.repository == 'Nyan33/ayaori-ivory-cart' &&
-      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
-       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish))
-    runs-on: windows-2022
-    timeout-minutes: 7
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      github.ref != 'refs/tags/v1.0.0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     concurrency: ivory-cart-publish
     permissions:
       contents: write
     steps:
-      - name: Download only the archive tested in this run
+      - name: Download both tested archives from this run only
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ivory-windows-x86_64-${{ github.sha }}
+          pattern: ivory-*-${{ github.sha }}
+          merge-multiple: true
           path: release
-      - name: Publish the verified ZIP without moving tags or replacing releases
+      - name: Verify and publish both platforms in one new release
         working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          MANUAL_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
-          MANUAL_VERSION: ${{ inputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          fail() { printf '%s\n' "$1" >&2; exit 1; }
-          [[ "$GH_REPO" == "Nyan33/ayaori-ivory-cart" && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "Unexpected repository or commit"
-          shopt -s nullglob
-          candidates=(IvoryCart-*-windows-x86_64.zip)
-          [[ ${#candidates[@]} == 1 ]] || fail "Expected exactly one verified Windows ZIP"
-          archive="${candidates[0]}"
-          [[ "$archive" =~ ^IvoryCart-((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))-windows-x86_64\.zip$ ]] || fail "Unexpected Windows ZIP name"
-          tag="v${BASH_REMATCH[1]}"
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            [[ "$GITHUB_REF" == refs/heads/main && "$MANUAL_PUBLISH" == true && "$MANUAL_VERSION" == "$tag" ]] || fail "Manual inputs did not match the main package version"
-          else
-            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/tags/$tag" ]] || fail "Push tag did not match the package version"
-          fi
-          [[ -f "$archive" && ! -L "$archive" && -f "$archive.sha256" && ! -L "$archive.sha256" ]] || fail "Verified ZIP or checksum missing"
-          # Never execute code from the artifact in this write-enabled job.
-          python - "$archive" "$tag" <<'PYTHON'
+          [[ "$GH_REPO" == "Nyan33/ayaori-ivory-cart" && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITHUB_REF" =~ ^refs/tags/v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$ ]]
+          version="${BASH_REMATCH[1]}"
+          tag="v$version"
+          [[ "$version" != 1.0.0 ]]
+          assets=()
+          for target in windows-x86_64 linux-x86_64; do
+            archive="IvoryCart-$version-$target.zip"
+            [[ -f "$archive" && ! -L "$archive" && -f "$archive.sha256" && ! -L "$archive.sha256" ]]
+            python - "$archive" "$version" "$target" "$GITHUB_SHA" <<'PYTHON'
           import hashlib, json, pathlib, sys, zipfile
           archive = pathlib.Path(sys.argv[1])
-          expected = pathlib.Path(str(archive) + ".sha256").read_text(encoding="ascii").split()
           with archive.open("rb") as stream:
-              actual = hashlib.file_digest(stream, "sha256").hexdigest()
-          if expected != [actual, archive.name]:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          if pathlib.Path(str(archive) + ".sha256").read_text(encoding="ascii").split() != [digest, archive.name]:
               raise SystemExit("Package SHA-256 or checksum filename mismatch")
+          version, target, revision = sys.argv[2:]
+          base = "IvoryCart.ayplug/"
+          suffix = ".dll" if target.startswith("windows") else ".so"
+          expected = {"INSTALL.md"} | {base + leaf for leaf in (
+              "IvoryCart" + suffix, "IvoryEditor" + suffix, "manifest.json", "editor.json",
+              "resources/ivory/IvoryCart.glb", "resources/ivory/NOTICE", "LICENSE",
+              "LICENSES/GPL-3.0-only.txt", "NOTICE", "SOURCE.txt")}
           with zipfile.ZipFile(archive) as bundle:
-              manifest = json.loads(bundle.read("IvoryCart.ayplug/manifest.json"))
-              if (bundle.testzip() is not None or manifest["id"] != "org.ayaori.ivory-cart"
-                      or "v" + manifest["version"] != sys.argv[2] or manifest["target"] != "windows-x86_64"):
-                  raise SystemExit("Package identity, tag or integrity mismatch")
+              if bundle.namelist() != sorted(expected) or bundle.testzip() is not None:
+                  raise SystemExit("Unexpected runtime archive inventory")
+              manifest = json.loads(bundle.read(base + "manifest.json"))
+              if (manifest["id"], manifest["abi"], manifest["version"], manifest["target"]) != (
+                  "org.ayaori.ivory-cart", 2, version, target):
+                  raise SystemExit("Package identity, tag or target mismatch")
+              source = bundle.read(base + "SOURCE.txt").decode("ascii").splitlines()[0]
+              if source != f"Corresponding source: https://github.com/Nyan33/ayaori-ivory-cart/archive/{revision}.zip":
+                  raise SystemExit("Package source revision mismatch")
           PYTHON
-          echo "Verified ZIP identity, manifest and SHA-256."
-          refs="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')"
-          if grep -Fxq "refs/tags/$tag" <<<"$refs"; then
-            [[ "$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
-            options=(--verify-tag)
-          else
-            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$MANUAL_PUBLISH" == true ]]
-            options=(--target "$GITHUB_SHA")
-          fi
+            assets+=("$archive" "$archive.sha256")
+          done
+          [[ "$(find . -mindepth 1 -maxdepth 1 | wc -l)" == 4 ]]
+          [[ "$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
           published="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')"
           if grep -Fxq "$tag" <<<"$published"; then
-            echo "Release already exists. Neither the release nor its assets were changed." >&2
+            echo "Release already exists; refusing to alter it." >&2
             exit 1
           fi
-          uri="https://github.com/$GH_REPO/releases/download/$tag/$archive"
-          [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] || fail "Main changed after this build"
-          gh release create "$tag" "${options[@]}" "$archive" "$archive.sha256" \
-            --title "Ivory Cart $tag" \
-            --notes "[Windows x64 ZIP]($uri) · [SHA-256]($uri.sha256). Extract and copy the complete IvoryCart.ayplug folder. Requires an AyPlug 2 host with AY_MEDIA_V2, a compatible Qt editor host and your own uncompressed SF2. See [installation](https://github.com/$GH_REPO/blob/$tag/INSTALL.md)."
+          url="https://github.com/$GH_REPO/releases/download/$tag"
+          win="IvoryCart-$version-windows-x86_64.zip"
+          linux="IvoryCart-$version-linux-x86_64.zip"
+          gh release create "$tag" --verify-tag --draft "${assets[@]}" --title "Ivory Cart $tag" \
+            --notes "[Windows x64 ZIP]($url/$win) · [SHA-256]($url/$win.sha256)
+
+          [Linux x64 ZIP]($url/$linux) · [SHA-256]($url/$linux.sha256)
+
+          [Corresponding Source at the exact commit](https://github.com/$GH_REPO/archive/$GITHUB_SHA.zip); GitHub also provides Source code archives below. See [installation](https://github.com/$GH_REPO/blob/$GITHUB_SHA/INSTALL.md)."
+          gh release download "$tag" --dir verified --pattern "IvoryCart-$version-*.zip*"
+          for file in "${assets[@]}"; do cmp "$file" "verified/$file"; done
           [[ "$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
-          gh release download "$tag" --dir verify --pattern "$archive" --pattern "$archive.sha256"
-          cmp "$archive" "verify/$archive"
-          cmp "$archive.sha256" "verify/$archive.sha256"
+          gh release edit "$tag" --draft=false

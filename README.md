@@ -50,8 +50,7 @@ Use CMake 3.20+, a 64-bit C++20 toolchain, and Qt 6.5+ Widgets and Test.
 Use the same Qt runtime and compiler ABI as your host. For local audio audition,
 install Qt Multimedia and configure with `-DIVORY_LAB_AUDIO=ON`; without it the
 test host renders preview audio offline. Python 3.9+ enables package tests.
-A full checkout or the extracted ZIP is sufficient; when rebuilding the ZIP,
-run the following commands in **Source/** and leave **IvoryCart.ayplug** beside it.
+Download **Source code** next to the binary on the [release page](https://github.com/Nyan33/ayaori-ivory-cart/releases), or check out that exact tag. The installed bundle's SOURCE.txt also links to the exact source commit. Build from the extracted source tree; no source is required to run the binary.
 
 Windows x64, Visual Studio 2022 (put the matching Qt bin folder on PATH):
 

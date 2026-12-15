@@ -8,7 +8,8 @@ Imported Ayaori code and test fixture in third_party/ayaori, sdk/ayeditor.h
 and the subset in sdk/vendor/ are GPL-3.0-only. See LICENSES/GPL-3.0-only.txt,
 third_party/ayaori/ORIGIN.md, and sdk/vendor/ORIGIN.md. Each code license
 permits combination under section 13; the respective terms remain in effect.
-Supply the complete matching source when distributing binaries.
+Supply the complete matching source when distributing binaries. See the exact
+commit link in the installed bundle's SOURCE.txt.
 
 The original runtime model resources/ivory/IvoryCart.glb is licensed separately
 under CC BY-SA 4.0; retain its credit and license in resources/ivory/NOTICE.

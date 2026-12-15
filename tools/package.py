@@ -6,6 +6,7 @@ import json
 import re
 import stat
 import struct
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -14,6 +15,7 @@ NAME = "IvoryCart.ayplug"
 PLUGIN = "org.ayaori.ivory-cart"
 MODEL = "resources/ivory/IvoryCart.glb"
 CREDIT = "resources/ivory/NOTICE"
+NOTICES = {"LICENSE", "NOTICE", "LICENSES/GPL-3.0-only.txt", "SOURCE.txt"}
 TARGETS = {"windows-x86_64": "dll", "linux-x86_64": "so"}
 
 
@@ -90,11 +92,20 @@ def collect(folder, target):
         rel = path.relative_to(folder).as_posix()
         require(plain(path), f"Refuse link in bundle: {rel}")
         if path.is_dir():
-            require(rel in ("resources", "resources/ivory"), f"Unexpected folder: {rel}")
+            require(rel in ("resources", "resources/ivory", "LICENSES"), f"Unexpected folder: {rel}")
         else:
             entries.add(rel)
+    if entries & NOTICES:
+        expected |= NOTICES
     require(entries == expected, f"Unexpected or missing bundle files: {entries ^ expected}")
     data = {rel: read(folder, rel) for rel in expected}
+    if entries & NOTICES:
+        for rel in NOTICES - {"SOURCE.txt"}:
+            require(data[rel] == read(ROOT, rel), "Installed license or notice mismatch")
+        require(re.fullmatch(
+            rb"Corresponding source: https://github.com/Nyan33/ayaori-ivory-cart/archive/[a-f0-9]{40}\.zip\n"
+            rb"The release page also provides GitHub's Source code downloads for the exact tag\.\n",
+            data["SOURCE.txt"]), "Invalid Corresponding Source link")
     check_binary(data[processor], target)
     check_binary(data[editor], target)
     require(data[MODEL] == read(model_path(), MODEL) and data[CREDIT] == read(ROOT, CREDIT),
@@ -120,7 +131,15 @@ def inventory(folder, target):
     for rel in sources:
         require(rel.endswith((".h", ".hpp", ".cpp", ".py", ".cmake", ".md", ".txt", ".list", ".yml", ".png"))
                 or rel in ("LICENSE", "NOTICE", CREDIT, "docs/screenshots/NOTICE"), f"Unknown file: {rel}")
-        items["Source/" + rel] = read(ROOT, rel)
+        read(ROOT, rel)
+    revision = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    require(re.fullmatch(r"[a-f0-9]{40}", revision), "Invalid source revision")
+    for rel in sorted(NOTICES - {"SOURCE.txt"}):
+        items[f"{NAME}/{rel}"] = read(ROOT, rel)
+    items[f"{NAME}/SOURCE.txt"] = (
+        f"Corresponding source: https://github.com/Nyan33/ayaori-ivory-cart/archive/{revision}.zip\n"
+        "The release page also provides GitHub's Source code downloads for the exact tag.\n"
+    ).encode("ascii")
     items["INSTALL.md"] = read(ROOT, "INSTALL.md")
     return items
 
