@@ -69,8 +69,11 @@ def validate(args):
     viewer = compiled / ("test_editor" + SUFFIX)
     driver = tools / ("ayplug" + SUFFIX)
 
-    with tempfile.TemporaryDirectory() as temp:
-        stage = Path(temp)
+    # The SDK requires a canonical directory spelling. On Windows the
+    # runner's default TEMP may contain an 8.3 alias (for example RUNNER~1).
+    # Make the clean install beside the build, and resolve it before use.
+    with tempfile.TemporaryDirectory(prefix="ivory-release-check-", dir=compiled.parent) as temp:
+        stage = Path(temp).resolve(strict=True)
         archive, digest = create(original, TARGET, stage / "archives")
         install = stage / "Clean install"
         with zipfile.ZipFile(archive) as z:
