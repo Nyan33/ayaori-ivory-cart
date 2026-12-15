@@ -1,0 +1,137 @@
+name: Build and release Ivory Cart
+on:
+  push:
+    branches: [main, develop]
+    tags: ['v*']
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        description: Publish the verified main build as a new release
+        required: false
+        default: false
+      version:
+        type: string
+        description: Exact release tag, including the leading v
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the independent ABI 2 reference host
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Nyan33/ayaori-plugin-sdk
+          ref: de7101030157652eaa97f754b31d0857cce4505e
+          path: reference-sdk
+          persist-credentials: false
+      - name: Install native Qt 6 for the companion editor
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          aqtversion: '==3.3.0'
+          py7zrversion: '==1.1.0'
+          cache: false
+      - name: Build, test and load the extracted Windows bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          cmake --build build --config Release --parallel 2
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error
+          cmake -S reference-sdk -B build-sdk -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=OFF
+          cmake --build build-sdk --config Release --parallel 2 --target ayplug Trim_bundle
+          python -B tools/verify.py --sdk reference-sdk --sdk-build build-sdk --build build/Release --dest dist
+      - name: Store the tested ZIP and checksum only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ivory-windows-x86_64-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: verify
+    if: >-
+      github.repository == 'Nyan33/ayaori-ivory-cart' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish))
+    runs-on: windows-2022
+    timeout-minutes: 7
+    concurrency: ivory-cart-publish
+    permissions:
+      contents: write
+    steps:
+      - name: Download only the archive tested in this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ivory-windows-x86_64-${{ github.sha }}
+          path: release
+      - name: Publish the verified ZIP without moving tags or replacing releases
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MANUAL_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+          MANUAL_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GH_REPO" == "Nyan33/ayaori-ivory-cart" && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          shopt -s nullglob
+          candidates=(IvoryCart-*-windows-x86_64.zip)
+          [[ ${#candidates[@]} == 1 ]]
+          archive="${candidates[0]}"
+          [[ "$archive" =~ ^IvoryCart-((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))-windows-x86_64\.zip$ ]]
+          tag="v${BASH_REMATCH[1]}"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main && "$MANUAL_PUBLISH" == true && "$MANUAL_VERSION" == "$tag" ]]
+          else
+            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/tags/$tag" ]]
+          fi
+          [[ -f "$archive" && ! -L "$archive" && -f "$archive.sha256" && ! -L "$archive.sha256" ]]
+          [[ "$(sha256sum "$archive")" == "$(cat "$archive.sha256")" ]]
+          # Never execute code from the artifact in this write-enabled job.
+          python - "$archive" "$tag" <<'PYTHON'
+          import json, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as bundle:
+              manifest = json.loads(bundle.read("IvoryCart.ayplug/manifest.json"))
+              if (bundle.testzip() is not None or manifest["id"] != "org.ayaori.ivory-cart"
+                      or "v" + manifest["version"] != sys.argv[2] or manifest["target"] != "windows-x86_64"):
+                  raise SystemExit("Package identity, tag or integrity mismatch")
+          PYTHON
+          refs="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')"
+          if grep -Fxq "refs/tags/$tag" <<<"$refs"; then
+            [[ "$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
+            options=(--verify-tag)
+          else
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$MANUAL_PUBLISH" == true ]]
+            options=(--target "$GITHUB_SHA")
+          fi
+          published="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq "$tag" <<<"$published"; then
+            echo "Release already exists. Neither the release nor its assets were changed." >&2
+            exit 1
+          fi
+          uri="https://github.com/$GH_REPO/releases/download/$tag/$archive"
+          [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]
+          gh release create "$tag" "${options[@]}" "$archive" "$archive.sha256" \
+            --title "Ivory Cart $tag" \
+            --notes "[Windows x64 ZIP]($uri) · [SHA-256]($uri.sha256). Extract and copy the complete IvoryCart.ayplug folder. Requires an AyPlug 2 host with AY_MEDIA_V2, a compatible Qt editor host and your own uncompressed SF2. See [installation](https://github.com/$GH_REPO/blob/$tag/INSTALL.md)."
+          [[ "$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
+          gh release download "$tag" --dir verify --pattern "$archive" --pattern "$archive.sha256"
+          cmp "$archive" "verify/$archive"
+          cmp "$archive.sha256" "verify/$archive.sha256"
