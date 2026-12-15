@@ -1,5 +1,5 @@
-.github/workflows/ivory-cart.yml
 .github/workflows/ivory-cart-linux.yml
+.github/workflows/ivory-cart.yml
 CMakeLists.txt
 INSTALL.md
 LICENSE
